@@ -56,6 +56,50 @@ def _dflash_debug_dump_target_hidden(tag, target_hidden):
     print(f"[DFLASH-DEBUG] saved {path}", flush=True)
 
 
+_DDTREE_DEBUG_STATE = {"count": 0}
+
+
+def _dflash_debug_dump_draft_logits(draft_logits):
+    """Dump DDTree draft logits (the tree input) for cross-framework comparison.
+
+    Enabled by the DFLASH_DEBUG_DUMP env var (output directory). draft_logits is
+    [draft_horizon, vocab] for a single request. Saves the full logits tensor
+    plus per-position argmax and top-k token ids / log-softmax probs, mirroring
+    the HF ddtree.py dump so the HF and vLLM tree inputs can be compared: a
+    matching argmax but differing lower-rank log-probs is the signature of the
+    framework-numerics divergence that DDTree amplifies.
+    """
+    dump_dir = os.environ.get("DFLASH_DEBUG_DUMP")
+    if not dump_dir:
+        return
+    step_idx = _DDTREE_DEBUG_STATE["count"]
+    if step_idx >= int(os.environ.get("DFLASH_DEBUG_LIMIT", "8")):
+        return
+    _DDTREE_DEBUG_STATE["count"] = step_idx + 1
+    logits = draft_logits.detach().float()
+    if logits.dim() == 3:
+        logits = logits[0]
+    k = min(10, int(logits.shape[-1]))
+    top_logits, top_token_ids = torch.topk(logits, k=k, dim=-1)
+    log_z = torch.logsumexp(logits, dim=-1, keepdim=True)
+    top_log_probs = top_logits - log_z
+    tag = f"step{step_idx:03d}"
+    summary = {
+        "framework": "vllm",
+        "tag": tag,
+        "shape": tuple(draft_logits.shape),
+        "dtype": str(draft_logits.dtype),
+        "argmax": logits.argmax(dim=-1).tolist(),
+        "top_token_ids": top_token_ids.tolist(),
+        "top_log_probs": [[round(value, 5) for value in row] for row in top_log_probs.tolist()],
+    }
+    print(f"[DDTREE-DEBUG] {summary}", flush=True)
+    os.makedirs(dump_dir, exist_ok=True)
+    path = os.path.join(dump_dir, f"vllm_draft_logits_{tag}.pt")
+    torch.save({"summary": summary, "draft_logits": draft_logits.detach().cpu()}, path)
+    print(f"[DDTREE-DEBUG] saved {path}", flush=True)
+
+
 class DFlashProposer(SpecDecodeBaseProposer):
     def __init__(
         self,
@@ -567,6 +611,7 @@ class DFlashProposer(SpecDecodeBaseProposer):
         draft_logits = draft_logits.view(
             batch_size, self.num_speculative_tokens, draft_logits.shape[-1]
         )
+        _dflash_debug_dump_draft_logits(draft_logits[0])
         proposals = [
             build_ddtree_proposal(draft_logits[req_idx], ddtree_size)
             for req_idx in range(batch_size)
