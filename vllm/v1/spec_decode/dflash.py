@@ -58,6 +58,32 @@ def _dflash_debug_dump_target_hidden(tag, target_hidden):
 
 _DDTREE_DEBUG_STATE = {"count": 0}
 
+_INPUT_IDS_DEBUG_STATE = {"count": 0}
+
+
+def _dflash_debug_print_input_ids(target_token_ids: torch.Tensor) -> None:
+    """Print the per-propose target_token_ids list for cross-framework comparison.
+
+    Enabled by the DFLASH_DEBUG_DUMP env var (same gate as the other dumps).
+    Mirrors the `[DFLASH-DEBUG] hf_input_ids ...` line emitted by the HF
+    benchmark right after tokenize. The first propose call for a request sees
+    the full prefill prompt, so the first vllm_input_ids line for a given
+    request should match the corresponding hf_input_ids line byte-for-byte.
+    Subsequent calls only contain the per-step query window, which is expected
+    to differ from the HF cadence.
+    """
+    if not os.environ.get("DFLASH_DEBUG_DUMP"):
+        return
+    idx = _INPUT_IDS_DEBUG_STATE["count"]
+    if idx >= int(os.environ.get("DFLASH_DEBUG_LIMIT", "8")):
+        return
+    _INPUT_IDS_DEBUG_STATE["count"] = idx + 1
+    ids = target_token_ids.detach().to("cpu").tolist()
+    print(
+        f"[DFLASH-DEBUG] vllm_input_ids call={idx} len={len(ids)} ids={ids}",
+        flush=True,
+    )
+
 
 def _dflash_debug_dump_draft_logits(draft_logits):
     """Dump DDTree draft logits (the tree input) for cross-framework comparison.
@@ -566,6 +592,7 @@ class DFlashProposer(SpecDecodeBaseProposer):
             raise RuntimeError("propose_ddtree called while DDTree is disabled")
 
         batch_size = common_attn_metadata.batch_size()
+        _dflash_debug_print_input_ids(target_token_ids)
         _dflash_debug_dump_target_hidden("propose", target_hidden_states)
         target_hidden_states = self.model.combine_hidden_states(target_hidden_states)
         assert target_hidden_states.shape[-1] == self.hidden_size
